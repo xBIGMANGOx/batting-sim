@@ -31,10 +31,17 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var lightTooDark = false                  // even max ISO can't keep brightness
     @Published var brightness: Double = 0                // 0-1 average luma
     @Published var focusLocked = false
-    @Published var poseEnabled = true { didSet { let v = poseEnabled; videoQueue.async { self.poseOn = v } } }
+    @Published var poseEnabled = false { didSet { let v = poseEnabled; videoQueue.async { self.poseOn = v } } }
     @Published var joints: [VNHumanBodyPoseObservation.JointName: CGPoint] = [:]
     @Published var poseFPS: Double = 0
     @Published var thermal: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState
+
+    // Phase 2: ball tracking
+    @Published var trackerState: BallTracker.State = .needsSetup
+    @Published var overlay = LiveOverlay()
+    @Published var hits: [HitResult] = []          // newest first
+    @Published var message: String?
+    private let tracker = BallTracker()
 
     // MARK: - Video-queue-only state
     private var frameCount = 0
@@ -42,7 +49,7 @@ final class CameraManager: NSObject, ObservableObject {
     private var windowStart: CFTimeInterval = 0
     private var frameIndex = 0
     private var poseStride = 8
-    private var poseOn = true
+    private var poseOn = false
     private let poseLock = NSLock()
     private var poseBusy = false
     private var poseCount = 0
@@ -53,6 +60,10 @@ final class CameraManager: NSObject, ObservableObject {
 
     override init() {
         super.init()
+        tracker.onState = { [weak self] s in DispatchQueue.main.async { self?.trackerState = s } }
+        tracker.onOverlay = { [weak self] o in DispatchQueue.main.async { self?.overlay = o } }
+        tracker.onMessage = { [weak self] m in DispatchQueue.main.async { self?.show(m) } }
+        tracker.onHit = { [weak self] h in DispatchQueue.main.async { self?.addHit(h) } }
         NotificationCenter.default.addObserver(
             self, selector: #selector(thermalChanged),
             name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
@@ -187,7 +198,9 @@ final class CameraManager: NSObject, ObservableObject {
         }
         let d = dims(fmt)
         let stride = max(1, Int((fps / 30).rounded()))   // run pose ~30 times a second
+        let fov = Double(fmt.videoFieldOfView)
         videoQueue.async {
+            self.tracker.setFieldOfView(fov)
             self.poseStride = stride
             self.frameCount = 0; self.dropCount = 0; self.windowStart = 0
         }
@@ -291,6 +304,30 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
+    // MARK: - Ball tracking
+
+    /// Tap point in capture-device coordinates (0-1, same as the tracker's image).
+    func setTee(at devicePoint: CGPoint) {
+        videoQueue.async { self.tracker.requestTeeSetup(at: devicePoint) }
+    }
+
+    private func addHit(_ hit: HitResult) {
+        var list = [hit] + hits
+        // Replays are big (~30 MB each); keep them for the last 3 hits only.
+        for i in list.indices where i >= 3 { list[i].replay = nil }
+        hits = Array(list.prefix(25))
+    }
+
+    private var messageToken = 0
+    private func show(_ text: String) {
+        message = text
+        messageToken += 1
+        let token = messageToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+            if self.messageToken == token { self.message = nil }
+        }
+    }
+
     // MARK: - Helpers
 
     private func publish(_ change: @escaping (CameraManager) -> Void) {
@@ -307,6 +344,9 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         frameIndex &+= 1
 
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+        let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
+        tracker.process(pixelBuffer, time: time)
 
         if frameIndex % 15 == 0 {
             let b = averageLuma(pixelBuffer)

@@ -11,6 +11,40 @@ final class PreviewConverter {
         guard let layer else { return nil }
         return layer.layerPointConverted(fromCaptureDevicePoint: CGPoint(x: p.x, y: 1 - p.y))
     }
+
+    /// Capture-device points are normalized with the origin at the top-left (same as the tracker).
+    func screenPoint(fromDevice p: CGPoint) -> CGPoint? {
+        guard let layer else { return nil }
+        return layer.layerPointConverted(fromCaptureDevicePoint: p)
+    }
+}
+
+/// Draws the tee marker and the ball's tracked path over the live preview.
+struct TrackOverlayView: View {
+    let overlay: LiveOverlay
+    let converter: PreviewConverter
+
+    var body: some View {
+        Canvas { ctx, _ in
+            if let c = overlay.teeCenter,
+               let sc = converter.screenPoint(fromDevice: c),
+               let edge = converter.screenPoint(fromDevice: CGPoint(x: c.x + overlay.teeRadiusU, y: c.y)) {
+                let r = max(8, hypot(edge.x - sc.x, edge.y - sc.y) * 1.6)
+                let color: Color = overlay.state == .ready ? .green : (overlay.state == .tracking ? .orange : .yellow)
+                ctx.stroke(Path(ellipseIn: CGRect(x: sc.x - r, y: sc.y - r, width: 2 * r, height: 2 * r)),
+                           with: .color(color), lineWidth: 3)
+            }
+            var path = Path()
+            var first = true
+            for p in overlay.trail {
+                guard let s = converter.screenPoint(fromDevice: p) else { continue }
+                if first { path.move(to: s); first = false } else { path.addLine(to: s) }
+                ctx.fill(Path(ellipseIn: CGRect(x: s.x - 4, y: s.y - 4, width: 8, height: 8)), with: .color(.red))
+            }
+            ctx.stroke(path, with: .color(.red.opacity(0.8)), lineWidth: 2)
+        }
+        .allowsHitTesting(false)
+    }
 }
 
 final class PreviewView: UIView {

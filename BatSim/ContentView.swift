@@ -5,8 +5,11 @@ struct ContentView: View {
     @State private var converter = PreviewConverter()
     @State private var sessionStart = Date()
     @State private var showControls = true
+    @State private var showStats = false
+    @State private var settingTee = false
+    @State private var replayHit: HitResult?
 
-    private let shutterOptions: [Double] = [500, 1000, 2000, 4000]
+    private let shutterOptions: [Double] = [500, 1000, 2000]
 
     var body: some View {
         ZStack {
@@ -14,7 +17,15 @@ struct ContentView: View {
 
             if cam.authorized {
                 ZStack {
-                    CameraPreview(session: cam.session, converter: converter) { p in cam.focus(at: p) }
+                    CameraPreview(session: cam.session, converter: converter) { p in
+                        if settingTee {
+                            cam.setTee(at: p)
+                            settingTee = false
+                        } else {
+                            cam.focus(at: p)
+                        }
+                    }
+                    TrackOverlayView(overlay: cam.overlay, converter: converter)
                     if cam.poseEnabled {
                         SkeletonView(joints: cam.joints, converter: converter)
                     }
@@ -26,11 +37,28 @@ struct ContentView: View {
                     .padding()
             }
 
-            VStack {
+            VStack(spacing: 8) {
                 HStack(alignment: .top) {
-                    statsPanel
+                    VStack(alignment: .leading, spacing: 8) {
+                        statusPill
+                        if showStats { statsPanel } else { miniStats }
+                    }
                     Spacer()
-                    verdictPanel
+                    resultsPanel
+                }
+                if let m = cam.message {
+                    Text(m)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(.blue.opacity(0.85), in: Capsule())
+                }
+                if settingTee {
+                    Text("Tap the ball sitting on the tee")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                        .background(.yellow, in: Capsule())
                 }
                 Spacer()
                 if showControls { controlsBar }
@@ -48,9 +76,47 @@ struct ContentView: View {
             UIApplication.shared.isIdleTimerDisabled = false
             cam.stop()
         }
+        .fullScreenCover(item: $replayHit) { hit in
+            if let clip = hit.replay {
+                ReplayView(hit: hit, clip: clip)
+            } else {
+                Text("Replay no longer available").foregroundStyle(.white)
+            }
+        }
     }
 
-    // MARK: - Panels
+    // MARK: - Status
+
+    private var statusPill: some View {
+        Text(cam.trackerState.rawValue)
+            .font(.system(size: 18, weight: .bold))
+            .foregroundStyle(cam.trackerState == .ready ? .black : .white)
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .background(statusColor, in: Capsule())
+    }
+
+    private var statusColor: Color {
+        switch cam.trackerState {
+        case .needsSetup: return .gray
+        case .waiting: return .blue
+        case .ready: return .green
+        case .tracking: return .orange
+        }
+    }
+
+    private var miniStats: some View {
+        HStack(spacing: 10) {
+            Text(String(format: "%.0f fps", cam.measuredFPS)).foregroundStyle(fpsColor)
+            Text(lightShort).foregroundStyle(lightColor)
+            Text(thermalText).foregroundStyle(thermalColor)
+            Button("Stats") { showStats = true }
+                .font(.system(size: 12, weight: .semibold))
+                .buttonStyle(.bordered).tint(.white)
+        }
+        .font(.system(size: 13, weight: .medium, design: .monospaced))
+        .padding(8)
+        .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 10))
+    }
 
     private var statsPanel: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -65,47 +131,79 @@ struct ContentView: View {
             TimelineView(.periodic(from: .now, by: 1)) { ctx in
                 row("Session", elapsed(since: sessionStart, now: ctx.date))
             }
+            Button("Hide stats") { showStats = false }
+                .font(.system(size: 12, weight: .semibold))
+                .buttonStyle(.bordered).tint(.white)
         }
-        .font(.system(size: 14, weight: .medium, design: .monospaced))
+        .font(.system(size: 13, weight: .medium, design: .monospaced))
         .padding(10)
         .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 10))
     }
 
-    private var verdictPanel: some View {
-        VStack(alignment: .trailing, spacing: 6) {
-            Text(verdictText)
-                .font(.system(size: 18, weight: .bold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12).padding(.vertical, 8)
-                .background(verdictColor, in: Capsule())
+    // MARK: - Results
+
+    private var resultsPanel: some View {
+        VStack(alignment: .trailing, spacing: 8) {
+            if let hit = cam.hits.first {
+                HitCard(hit: hit)
+                if hit.replay != nil {
+                    Button("▶︎ Slow-mo replay") { replayHit = hit }
+                        .buttonStyle(.borderedProminent)
+                }
+            } else {
+                Text("Hit a ball to see\nspeed, launch angle\nand direction")
+                    .multilineTextAlignment(.trailing)
+                    .font(.system(size: 14))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .padding(10)
+                    .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 10))
+            }
+            if cam.hits.count > 1 {
+                VStack(alignment: .trailing, spacing: 2) {
+                    ForEach(cam.hits.dropFirst().prefix(5)) { h in
+                        Button {
+                            if h.replay != nil { replayHit = h }
+                        } label: {
+                            Text(h.isDribbler ? "Dribbler" : "\(Int(h.speedMPH.rounded())) mph · \(Int(h.launchDeg.rounded()))° · \(h.directionLabel)")
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(.white.opacity(h.replay != nil ? 1 : 0.7))
+                        }
+                    }
+                }
+                .padding(8)
+                .background(.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+            }
             Button(showControls ? "Hide controls" : "Show controls") { showControls.toggle() }
-                .font(.system(size: 13, weight: .semibold))
-                .buttonStyle(.bordered)
-                .tint(.white)
-            Text("Tap the tee to focus")
-                .font(.system(size: 12))
-                .foregroundStyle(.white.opacity(0.8))
+                .font(.system(size: 12, weight: .semibold))
+                .buttonStyle(.bordered).tint(.white)
         }
     }
 
+    // MARK: - Controls
+
     private var controlsBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
+            Button(settingTee ? "Cancel" : "Set tee") { settingTee.toggle() }
+                .buttonStyle(.borderedProminent)
+                .tint(settingTee ? .gray : .yellow)
+                .foregroundStyle(.black)
+
             Picker("FPS", selection: Binding(get: { cam.targetFPS }, set: { cam.setFPS($0) })) {
-                ForEach(cam.availableFPS, id: \.self) { Text("\(Int($0)) fps").tag($0) }
+                ForEach(cam.availableFPS, id: \.self) { Text("\(Int($0))").tag($0) }
             }
             .pickerStyle(.segmented)
-            .frame(width: 200)
+            .frame(width: 150)
 
             Picker("Shutter", selection: Binding(get: { cam.shutterDenominator }, set: { cam.setShutter($0) })) {
                 ForEach(shutterOptions, id: \.self) { Text("1/\(Int($0))").tag($0) }
             }
             .pickerStyle(.segmented)
-            .frame(width: 220)
+            .frame(width: 180)
 
-            Button("Re-check light") { cam.meterLight() }
-                .buttonStyle(.borderedProminent)
+            Button("Light") { cam.meterLight() }
+                .buttonStyle(.bordered)
 
-            Button(cam.focusLocked ? "Focus: locked" : "Focus: auto") { cam.toggleFocusLock() }
+            Button(cam.focusLocked ? "Focus 🔒" : "Focus") { cam.toggleFocusLock() }
                 .buttonStyle(.bordered)
 
             Toggle("Skeleton", isOn: $cam.poseEnabled)
@@ -113,7 +211,8 @@ struct ContentView: View {
                 .buttonStyle(.bordered)
         }
         .tint(.white)
-        .padding(10)
+        .font(.system(size: 14, weight: .semibold))
+        .padding(8)
         .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 12))
     }
 
@@ -131,19 +230,21 @@ struct ContentView: View {
         return String(format: "%d:%02d", s / 60, s % 60)
     }
 
-    // MARK: - Status logic
-
-    private var fpsHolding: Bool { cam.measuredFPS >= cam.targetFPS * 0.95 }
-
     private var fpsColor: Color {
         if cam.measuredFPS == 0 { return .white }
-        return fpsHolding ? .green : .orange
+        return cam.measuredFPS >= cam.targetFPS * 0.95 ? .green : .orange
     }
 
     private var lightText: String {
         if cam.lightTooDark { return "Too dark: add light" }
         if cam.isoRatio > 0.6 { return "Dim: image may be grainy" }
         return "Good"
+    }
+
+    private var lightShort: String {
+        if cam.lightTooDark { return "Too dark" }
+        if cam.isoRatio > 0.6 { return "Dim" }
+        return "Light OK"
     }
 
     private var lightColor: Color {
@@ -156,9 +257,9 @@ struct ContentView: View {
         switch cam.thermal {
         case .nominal: return "Cool"
         case .fair: return "Warm"
-        case .serious: return "Hot: may slow down"
-        case .critical: return "Too hot: stop and cool"
-        @unknown default: return "Unknown"
+        case .serious: return "Hot"
+        case .critical: return "Too hot"
+        @unknown default: return "?"
         }
     }
 
@@ -169,19 +270,5 @@ struct ContentView: View {
         case .serious: return .orange
         default: return .red
         }
-    }
-
-    private var verdictText: String {
-        if cam.measuredFPS == 0 { return "Starting…" }
-        if !fpsHolding { return "Not holding \(Int(cam.targetFPS)) fps" }
-        if cam.lightTooDark { return "\(Int(cam.targetFPS)) fps OK · needs light" }
-        return "GO: \(Int(cam.targetFPS)) fps holding"
-    }
-
-    private var verdictColor: Color {
-        if cam.measuredFPS == 0 { return .gray }
-        if !fpsHolding { return .orange }
-        if cam.lightTooDark { return .yellow.opacity(0.85) }
-        return .green
     }
 }
