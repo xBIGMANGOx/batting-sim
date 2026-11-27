@@ -3,8 +3,8 @@ import Vision
 import UIKit
 import QuartzCore
 
-/// Phase 1 camera test: runs the back camera at the highest frame rate it can,
-/// measures the real frame rate, checks the light, and runs body-pose detection.
+/// Runs the back camera at the highest frame rate it can, checks the light,
+/// feeds every frame to the ball tracker, and optionally runs live body-pose detection.
 final class CameraManager: NSObject, ObservableObject {
 
     // MARK: - Capture objects
@@ -36,12 +36,18 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var poseFPS: Double = 0
     @Published var thermal: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState
 
-    // Phase 2: ball tracking
+    // Ball tracking
     @Published var trackerState: BallTracker.State = .needsSetup
     @Published var overlay = LiveOverlay()
-    @Published var hits: [HitResult] = []          // newest first
     @Published var message: String?
+    @Published var teeDistanceInches: Double?
+    @Published var measuringDistance = false
+    @Published var autoReducedFPS = false
     private let tracker = BallTracker()
+    private let lidar = LiDARMeasurer()
+
+    /// A real hit was tracked (called on the main thread).
+    var onTrackedHit: ((TrackedHit) -> Void)?
 
     // MARK: - Video-queue-only state
     private var frameCount = 0
@@ -63,7 +69,9 @@ final class CameraManager: NSObject, ObservableObject {
         tracker.onState = { [weak self] s in DispatchQueue.main.async { self?.trackerState = s } }
         tracker.onOverlay = { [weak self] o in DispatchQueue.main.async { self?.overlay = o } }
         tracker.onMessage = { [weak self] m in DispatchQueue.main.async { self?.show(m) } }
-        tracker.onHit = { [weak self] h in DispatchQueue.main.async { self?.addHit(h) } }
+        tracker.onHit = { [weak self] h in DispatchQueue.main.async { self?.onTrackedHit?(h) } }
+        tracker.onTeeSet = { [weak self] s in DispatchQueue.main.async { self?.teeDistanceInches = s.distanceInches } }
+        teeDistanceInches = tracker.setup?.distanceInches
         NotificationCenter.default.addObserver(
             self, selector: #selector(thermalChanged),
             name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
@@ -71,7 +79,19 @@ final class CameraManager: NSObject, ObservableObject {
 
     @objc private func thermalChanged() {
         let state = ProcessInfo.processInfo.thermalState
-        DispatchQueue.main.async { self.thermal = state }
+        DispatchQueue.main.async {
+            self.thermal = state
+            // Protect the phone: drop the frame rate when it gets hot.
+            if state == .serious, self.targetFPS > 120, self.availableFPS.contains(120) {
+                self.autoReducedFPS = true
+                self.setFPS(120)
+                self.show("Phone is hot: switched to 120 fps")
+            } else if state == .critical, self.targetFPS > 60, self.availableFPS.contains(60) {
+                self.autoReducedFPS = true
+                self.setFPS(60)
+                self.show("Phone is very hot: switched to 60 fps. Give it a break.")
+            }
+        }
     }
 
     // MARK: - Start / stop
@@ -85,11 +105,11 @@ final class CameraManager: NSObject, ObservableObject {
             AVCaptureDevice.requestAccess(for: .video) { granted in
                 DispatchQueue.main.async {
                     self.authorized = granted
-                    if granted { self.configureAndRun() } else { self.statusText = "Camera access denied. Allow it in Settings → Batting Sim." }
+                    if granted { self.configureAndRun() } else { self.statusText = "Camera access denied. Allow it in Settings → MAG Batting Simulator." }
                 }
             }
         default:
-            statusText = "Camera access denied. Allow it in Settings → Batting Sim."
+            statusText = "Camera access denied. Allow it in Settings → MAG Batting Simulator."
         }
     }
 
@@ -311,15 +331,44 @@ final class CameraManager: NSObject, ObservableObject {
         videoQueue.async { self.tracker.requestTeeSetup(at: devicePoint) }
     }
 
-    private func addHit(_ hit: HitResult) {
-        var list = [hit] + hits
-        // Replays are big (~30 MB each); keep them for the last 3 hits only.
-        for i in list.indices where i >= 3 { list[i].replay = nil }
-        hits = Array(list.prefix(25))
+    func setRequireSound(_ on: Bool) {
+        videoQueue.async { self.tracker.requireSound = on }
+    }
+
+    /// Microphone crack, host-time seconds.
+    func crackHeard(at time: Double) {
+        videoQueue.async { self.tracker.addCrack(at: time) }
+    }
+
+    /// Stop the 240 fps camera briefly, measure the tee distance with LiDAR, restart.
+    func measureTeeDistance() {
+        guard let center = overlay.teeCenter else { show("Set the tee first"); return }
+        guard LiDARMeasurer.isAvailable else { show("No LiDAR on this phone; ball size is used instead"); return }
+        measuringDistance = true
+        let fov = tracker.fieldOfView
+        let aspect = Double(tracker.W) / Double(max(tracker.H, 1))
+        sessionQueue.async {
+            if self.session.isRunning { self.session.stopRunning() }
+            self.lidar.measure(at: center, mainFOV: fov, mainAspect: aspect) { inches in
+                self.measuringDistance = false
+                if let d = inches {
+                    let toCenter = d + BallTracker.ballRadiusInches     // LiDAR sees the front of the ball
+                    self.videoQueue.async { self.tracker.setTeeDistance(toCenter) }
+                    self.teeDistanceInches = toCenter
+                    self.show(String(format: "Tee is %.1f ft from the camera", toCenter / 12))
+                } else {
+                    self.show("LiDAR couldn't measure; ball size is used instead")
+                }
+                self.sessionQueue.async {
+                    if !self.session.isRunning { self.session.startRunning() }
+                    self.meterLight()
+                }
+            }
+        }
     }
 
     private var messageToken = 0
-    private func show(_ text: String) {
+    func show(_ text: String) {
         message = text
         messageToken += 1
         let token = messageToken
@@ -345,7 +394,10 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
 
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
-        let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
+        // Timestamps on the host clock, so they line up with the microphone.
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let host = CMClockGetHostTimeClock()
+        let time = CMSyncConvertTime(pts, from: session.synchronizationClock ?? host, to: host).seconds
         tracker.process(pixelBuffer, time: time)
 
         if frameIndex % 15 == 0 {
